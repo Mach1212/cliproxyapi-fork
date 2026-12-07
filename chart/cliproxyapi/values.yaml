@@ -119,3 +119,7 @@ haproxyImage: haproxy:3.2.25-alpine@sha256:5d97434a423c2533cfeb42874d45cf6d69a84
 nodeSelector: {}
 affinity: {}
 tolerations: []
+
+# The PriorityClass of both pods, for example one the kubelet evicts after other pods when
+# the node runs short of memory. Empty: the cluster's default.
+priorityClassName: ""

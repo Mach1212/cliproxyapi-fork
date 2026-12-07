@@ -128,6 +128,8 @@ Values worth setting:
 - `gate.hostPort`: clients reach the gate at its pod's node, port 8317. Pin the pods to that
   node with `affinity` or `nodeSelector`, which place both.
 - `auth.existingClaim`: the disk of signed-in accounts, when there is one already.
+- `priorityClassName`: a PriorityClass for both pods, for example one the kubelet evicts
+  after other pods when the node runs short of memory.
 
 The route from outside the cluster is yours to make; the chart has none. Send it to the gate
 (port 8317), and never cut an answer short: a model answer streams for minutes.
