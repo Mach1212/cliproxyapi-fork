@@ -53,8 +53,8 @@ func claudePage(utilization float64, cedar string) string {
 	return fmt.Sprintf(`{"seven_day":{"utilization":%v,"resets_at":%q},"limits":[],"cedar_ember":%s}`, utilization, testNow.Add(5*time.Hour).Format(time.RFC3339), cedar)
 }
 
-func codexPage(used, applicable int) string {
-	return fmt.Sprintf(`{"rate_limit":{"allowed":true,"limit_reached":%v,"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}},"rate_limit_reset_credits":{"available_count":2,"applicable_available_count":%d}}`, used >= 100, used, testNow.Add(48*time.Hour).Unix(), applicable)
+func codexPage(used int, reached bool, applicable int) string {
+	return fmt.Sprintf(`{"rate_limit":{"allowed":true,"limit_reached":%v,"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}},"rate_limit_reset_credits":{"available_count":2,"applicable_available_count":%d}}`, reached, used, testNow.Add(48*time.Hour).Unix(), applicable)
 }
 
 const weeklyGrant = `{"eligible":true,"grants":[{"id":"weekly-1","resets_left":1,"ends_at":"2026-12-10T22:00:00+00:00","usable_now":true,"clears":["seven_day"],"type":"weekly"}]}`
@@ -327,7 +327,7 @@ func TestWhatBecameOfAResetIsWhatTheOwnerIsTold(t *testing.T) {
 			kind, redeemURL := "weekly", claimURL
 			if test.provider == "codex" {
 				kind, redeemURL = "codex_rate_limits", consumeURL
-				pages.pages[usageSources["codex"].urls[0]] = codexPage(100, 1)
+				pages.pages[usageSources["codex"].urls[0]] = codexPage(100, true, 1)
 				pages.pages[usageSources["codex"].resets] = codexCredits
 			} else {
 				pages.pages[usageSources["claude"].urls[0]] = claudePage(100, weeklyGrant)
@@ -353,7 +353,7 @@ func TestAResetIsUsedOnlyWhenTheProviderTakesIt(t *testing.T) {
 	p := newTestPool(t, account{id: "grok", provider: "xai"})
 	register(t, p, heldBack("codex", "codex"))
 	pages := serveUsagePages(t, p)
-	pages.pages[usageSources["codex"].urls[0]] = codexPage(80, 0)
+	pages.pages[usageSources["codex"].urls[0]] = codexPage(80, false, 0)
 	pages.pages[usageSources["codex"].resets] = codexCredits
 
 	for _, test := range []struct{ name, path, body, want string }{
@@ -473,7 +473,7 @@ func TestAScheduledResetIsUsedOnceItsLimitIsUsedUp(t *testing.T) {
 	register(t, p, &coreauth.Auth{ID: "codex", Provider: "codex", Status: coreauth.StatusActive, Metadata: map[string]any{"account_id": "acct-1"}})
 	pages := serveUsagePages(t, p)
 	usageURL, creditsURL := usageSources["codex"].urls[0], usageSources["codex"].resets
-	pages.pages[usageURL], pages.pages[creditsURL] = codexPage(80, 0), codexCredits
+	pages.pages[usageURL], pages.pages[creditsURL] = codexPage(80, false, 0), codexCredits
 	p.readUsagePages(ctx)
 	if status, body := siteCall(t, p, "PUT", "/pool/v1/subscriptions/codex/scheduled-reset", `{"kind":"codex_rate_limits"}`); status != http.StatusOK {
 		t.Fatalf("scheduling: %d %v", status, body)
@@ -492,9 +492,9 @@ func TestAScheduledResetIsUsedOnceItsLimitIsUsedUp(t *testing.T) {
 		t.Fatalf("the provider was asked while the week was not used up")
 	}
 
-	pages.pages[usageURL] = codexPage(100, 1)
+	pages.pages[usageURL] = codexPage(100, true, 1)
 	pages.pages[consumeURL] = `{"code":"reset","windows_reset":2}`
-	pages.after = map[string]map[string]string{consumeURL: {usageURL: codexPage(0, 0)}}
+	pages.after = map[string]map[string]string{consumeURL: {usageURL: codexPage(0, false, 0)}}
 	p.now = func() time.Time { return testNow.Add(probeWait) }
 	p.readUsagePages(ctx)
 	watch()
@@ -514,6 +514,60 @@ func TestAScheduledResetIsUsedOnceItsLimitIsUsedUp(t *testing.T) {
 	asked = watch()
 	if watch() != asked {
 		t.Errorf("the provider was asked again once the reset was used")
+	}
+}
+
+func TestAScheduledCodexResetWaitsForOpenAIToSayTheWeekIsUsedUp(t *testing.T) {
+	ctx := context.Background()
+	p := newTestPool(t)
+	register(t, p, &coreauth.Auth{ID: "codex", Provider: "codex", Status: coreauth.StatusActive, Metadata: map[string]any{"account_id": "acct-1"}})
+	pages := serveUsagePages(t, p)
+	usageURL, creditsURL := usageSources["codex"].urls[0], usageSources["codex"].resets
+	// OpenAI says 100% while the week still serves a little, as it answered the live account.
+	pages.pages[usageURL], pages.pages[creditsURL] = codexPage(100, false, 0), codexCredits
+	pages.pages[consumeURL] = `{"code":"reset","windows_reset":1}`
+	p.readUsagePages(ctx)
+	if status, body := siteCall(t, p, "PUT", "/pool/v1/subscriptions/codex/scheduled-reset", `{"kind":"codex_rate_limits"}`); status != http.StatusOK {
+		t.Fatalf("scheduling: %d %v", status, body)
+	}
+	watchAt := func(at time.Time) {
+		t.Helper()
+		p.now = func() time.Time { return at }
+		p.watchScheduledResets(ctx)
+		p.background.Wait()
+	}
+
+	reads := len(askedFor(pages, usageURL))
+	watchAt(testNow)
+	if got := len(askedFor(pages, usageURL)); got != reads+1 {
+		t.Fatalf("the page was read %d times; want once more", got-reads)
+	}
+	if scheduled, _ := p.state.scheduledReset("codex"); len(askedFor(pages, consumeURL)) != 0 || scheduled.Problem != "" {
+		t.Fatalf("a week OpenAI does not say is used up was taken for one: %+v", scheduled)
+	}
+
+	// The week runs out: OpenAI refuses the proxy, which holds the account back. The watcher
+	// looks at once, though it waits two minutes after its last try.
+	auth, _ := p.manager.GetByID("codex")
+	auth.Status, auth.Unavailable, auth.NextRetryAfter = coreauth.StatusError, true, testNow.Add(48*time.Hour)
+	auth.Quota = coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: testNow.Add(48 * time.Hour)}
+	auth.LastError = &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+	if _, err := p.manager.Update(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	if held, _ := p.manager.GetByID("codex"); cooldownOf(held, testNow) == nil {
+		t.Fatal("the account is not held back")
+	}
+	pages.pages[usageURL] = codexPage(100, true, 1)
+	watchAt(testNow.Add(30 * time.Second))
+	if consumed := askedFor(pages, consumeURL); len(consumed) != 1 {
+		t.Fatalf("consumed: %v", consumed)
+	}
+	if _, ok := p.state.scheduledReset("codex"); ok {
+		t.Errorf("the used reset is still scheduled")
+	}
+	if held, _ := p.manager.GetByID("codex"); cooldownOf(held, testNow.Add(30*time.Second)) != nil {
+		t.Errorf("the proxy still holds the account back after the reset")
 	}
 }
 

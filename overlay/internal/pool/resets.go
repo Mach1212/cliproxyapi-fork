@@ -265,19 +265,33 @@ var errNotUsedUp = errText("the limit is not used up")
 
 // resetUses lets one use of a reset at a time go on for an account, and keeps the request id of
 // a use the provider may have made without the pool hearing back, so that asking again cannot
-// use a second reset. It also spaces out the watcher's tries of an account's scheduled reset.
+// use a second reset. It also spaces out the watcher's tries of an account's scheduled reset,
+// and notes which cooldown of the account the watcher has seen.
 type resetUses struct {
 	mu      sync.Mutex
 	busy    map[string]bool
 	pending map[string]pendingUse
 	next    map[string]time.Time
 	wait    map[string]time.Duration
+	seen    map[string]time.Time
 }
 
 type pendingUse struct{ reset, request string }
 
 func newResetUses() *resetUses {
-	return &resetUses{busy: map[string]bool{}, pending: map[string]pendingUse{}, next: map[string]time.Time{}, wait: map[string]time.Duration{}}
+	return &resetUses{busy: map[string]bool{}, pending: map[string]pendingUse{}, next: map[string]time.Time{}, wait: map[string]time.Duration{}, seen: map[string]time.Time{}}
+}
+
+// newCooldown tells whether the proxy's cooldown on the account, which lasts until until, is
+// one the watcher has not seen yet, and notes it as seen.
+func (u *resetUses) newCooldown(id string, until time.Time) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.seen[id].Equal(until) {
+		return false
+	}
+	u.seen[id] = until
+	return true
 }
 
 // begin takes the account's resets for one use. It is false while another use goes on.
@@ -540,19 +554,23 @@ func (p *Pool) limitUsedUp(auth *coreauth.Auth, limit string, now time.Time) boo
 }
 
 // watchScheduledResets uses the scheduled resets whose limit is used up as far as the pool
-// knows, or whose account the proxy holds back for a limit. Each is used only once the account's
-// page, read again, says its limit is used up.
+// knows, or whose account the proxy holds back. A cooldown the watcher has not seen yet, which is
+// how hitting the limit shows first, is looked at at once, even while the watcher waits after an
+// earlier try. Each reset is used only once the account's page, read again, says its limit is
+// used up.
 func (p *Pool) watchScheduledResets(ctx context.Context) {
 	now := p.now()
 	for id, scheduled := range p.state.scheduledResets() {
-		if scheduled.GaveUp || !p.resets.due(id, now) {
+		if scheduled.GaveUp {
 			continue
 		}
 		auth, ok := p.manager.GetByID(id)
 		if !ok || auth == nil || auth.Disabled {
 			continue
 		}
-		if !p.limitUsedUp(auth, scheduled.WaitsFor, now) && auth.RecoveryStageAt(now) != coreauth.RecoveryStageQuotaBlocked {
+		cooldown := cooldownOf(auth, now)
+		fresh := cooldown != nil && p.resets.newCooldown(id, cooldown.Until)
+		if !fresh && (!p.resets.due(id, now) || (cooldown == nil && !p.limitUsedUp(auth, scheduled.WaitsFor, now))) {
 			continue
 		}
 		if !p.resets.begin(id) {

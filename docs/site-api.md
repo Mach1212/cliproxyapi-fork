@@ -162,9 +162,12 @@ A scheduled reset:
 ```
 
 - Every ten seconds the pool looks at the scheduled resets. Once the limit is used up as far as it
-  knows, or the proxy holds the account back for a limit, it reads the account's page again, and
-  uses the reset only when that page says the limit is used up. Otherwise it waits two minutes
-  before it looks at the account again, then twice as long each time, up to half an hour.
+  knows, or the proxy holds the account back, it reads the account's page again, and uses the
+  reset only when that page says the limit is used up. A Codex week is used up when OpenAI says
+  its limit is reached, which comes after OpenAI already shows 100%. Otherwise the pool waits two
+  minutes before it looks at the account again, then twice as long each time, up to half an hour.
+  A cooldown on the account that it has not seen yet, which is how hitting the limit shows first,
+  it looks at at once.
 - Once the reset is used, the scheduled reset is gone.
 - `problem` says why the last try did not use it; it is left out while none failed. A try that may
   work later is made again after a minute, and twice as long each time after, up to half an hour.

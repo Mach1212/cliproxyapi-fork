@@ -129,6 +129,9 @@ type usagePage struct {
 	resetsKnown bool
 	// resetsApplicable is how many of a Codex account's resets OpenAI would take now.
 	resetsApplicable int
+	// weekUsedUp is the provider's own word on whether the week is used up, nil where it gives
+	// none. OpenAI says 100% while the week still serves a little.
+	weekUsedUp *bool
 }
 
 // namesReset tells whether the page names a weekly reset that is still to come.
@@ -140,6 +143,9 @@ func (page usagePage) namesReset(now time.Time) bool {
 // name of a model limit, such as "Fable".
 func (page usagePage) usedUp(limit string, now time.Time) bool {
 	if limit == limitWeek {
+		if page.weekUsedUp != nil {
+			return *page.weekUsedUp && page.namesReset(now)
+		}
 		return page.hasUsed && page.used >= 1 && page.namesReset(now)
 	}
 	for _, model := range page.models {
@@ -162,6 +168,9 @@ func (page usagePage) with(other usagePage) usagePage {
 	}
 	if page.resetsApplicable == 0 {
 		page.resetsApplicable = other.resetsApplicable
+	}
+	if page.weekUsedUp == nil {
+		page.weekUsedUp = other.weekUsedUp
 	}
 	page.models = slices.Clone(page.models)
 	for _, limit := range other.models {
@@ -650,6 +659,8 @@ func readCodexUsage(body []byte) (usagePage, error) {
 	var limit *struct {
 		Primary   *window `json:"primary_window"`
 		Secondary *window `json:"secondary_window"`
+		Reached   *bool   `json:"limit_reached"`
+		Allowed   *bool   `json:"allowed"`
 	}
 	if err := json.Unmarshal(raw.RateLimit, &limit); err != nil {
 		return usagePage{}, errNotUsagePage
@@ -660,6 +671,10 @@ func readCodexUsage(body []byte) (usagePage, error) {
 	}
 	if limit == nil {
 		return page, nil
+	}
+	if limit.Reached != nil || limit.Allowed != nil {
+		usedUp := (limit.Reached != nil && *limit.Reached) || (limit.Allowed != nil && !*limit.Allowed)
+		page.weekUsedUp = &usedUp
 	}
 	// The weekly window is the one of seven days, else the longer of the two, as with the
 	// headers.
