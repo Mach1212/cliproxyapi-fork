@@ -51,7 +51,11 @@ named they are nobody's, and use only what is shared with everyone.
   "weekly": {"used": 0.68, "used_known": true, "reset_at": "2026-11-16T23:00:00Z"},
   "model_limits": [{"model": "Fable", "used": 0.93, "reset_at": "2026-11-21T02:59:59Z"}],
   "rule": {"owner": "user_ada", "share": "everyone", "reserve_percent": 20,
-           "blocked_models": ["claude-fable-*"], "block_fast_mode": true}
+           "blocked_models": ["claude-fable-*"], "block_fast_mode": true},
+  "cooldown": {"until": "2026-11-16T23:00:29Z"},
+  "resets": [{"kind": "weekly", "name": "Weekly reset", "count": 1,
+              "expires_at": "2026-12-10T22:00:00Z", "usable_now": true, "waits_for": "week"}],
+  "scheduled_reset": null
 }]}
 ```
 
@@ -76,6 +80,15 @@ named they are nobody's, and use only what is shared with everyone.
   reports the weekly window of each of its groups of models besides Gemini's, named as Google
   names the group: `Claude and GPT models`, and on a Pro plan `Gemini 4 Argon`.
   Entries are sorted by model name and dropped once their reset has passed.
+- The figures of the account's answers from before its limit was given back, by a reset or by
+  clearing its cooldown, do not count (below).
+- `cooldown` is how the proxy holds the account back after a refusal, such as for a used-up
+  limit, and `null` while it does not. `until` is when it tries the account again. When it holds
+  back only some of the account's models, as for a full Fable limit, `models` names them, and
+  `until` is when it tries all of them again.
+- `resets` is always there, empty for an account without any: its limit resets, one entry per
+  kind (below).
+- `scheduled_reset` is the reset its owner scheduled (below), or `null`.
 
 ### The rule
 
@@ -113,6 +126,51 @@ When none is left, the request is refused with a message that says why:
 | 403 | `pool_model_blocked` | the model is blocked on every subscription the person may use |
 | 403 | `pool_fast_mode_blocked` | a Grok fast model, where fast mode is off |
 | 403 | `pool_not_shared` | no subscription for the model is shared with the person |
+
+## Resets and the cooldown
+
+A reset gives one of an account's limits back before its time. Claude gives an account grants of
+them, of several kinds; Codex gives reset credits. The pool reads them with the account's usage
+page: from Claude's page itself, and from the list of credits OpenAI keeps beside a Codex
+account's page.
+
+An entry of `resets`:
+
+| field | meaning |
+|---|---|
+| `kind` | Claude's `session` (the five hours), `weekly`, `fable` (the Fable limit, and what Fable used of the week) or `full` (the five hours and the week); for Codex, OpenAI's reset type, such as `codex_rate_limits`. |
+| `name` | What it is called, such as `Weekly reset`, or the title OpenAI gives its credits: `Full reset`. |
+| `count` | How many of the kind are left. |
+| `expires_at` | When the first of them expires, or `null`. |
+| `usable_now` | Whether the provider takes one now. OpenAI takes a credit only while the account's limit is used up. |
+| `waits_for` | The limit a scheduled use of it waits for: `week`, or the name of a model limit, such as `Fable`. Left out when it cannot wait for one, as Claude's five hours. |
+
+| call | does |
+|---|---|
+| `POST /pool/v1/subscriptions/{id}/resets` | With `{"kind": "weekly"}`, uses one reset of the kind: the one the provider takes now, else the one that expires first. It reads the account's page first, for its resets as they are. Answers `{"result": "reset"}` once the provider gave the limit back, or `{"result": "nothing_to_reset"}` when the provider kept the reset because nothing was used up. Anything else is a 400 that says why: none is left, the provider does not take it yet, Claude's resets are cooling down, the account's login is not taken, the provider could not confirm it. A reset that may have been used is asked for again with the same request id, so asking again cannot use a second one. One use at a time per account. |
+| `DELETE /pool/v1/subscriptions/{id}/cooldown` | Has the proxy try the account again at once, and forgets what the account's answers said of its use until then: they are of before the limit was given back. Its page is read again within a minute. |
+| `PUT /pool/v1/subscriptions/{id}/scheduled-reset` | With `{"kind": "weekly"}`, schedules a reset of the kind for when the limit it waits for is used up, in place of the one scheduled before. Answers the scheduled reset. A kind the account has none of, or one that cannot wait, is a 400. |
+| `DELETE /pool/v1/subscriptions/{id}/scheduled-reset` | Forgets the scheduled reset. |
+
+Using a reset clears the cooldown too, and reads the page again for the figures after it.
+
+A scheduled reset:
+
+```json
+{"kind": "weekly", "name": "Weekly reset", "waits_for": "week", "since": "2026-12-07T16:00:00Z",
+ "problem": "Claude does not take another reset yet. Try again later.", "gave_up": false}
+```
+
+- Every ten seconds the pool looks at the scheduled resets. Once the limit is used up as far as it
+  knows, or the proxy holds the account back for a limit, it reads the account's page again, and
+  uses the reset only when that page says the limit is used up. Otherwise it waits two minutes
+  before it looks at the account again, then twice as long each time, up to half an hour.
+- Once the reset is used, the scheduled reset is gone.
+- `problem` says why the last try did not use it; it is left out while none failed. A try that may
+  work later is made again after a minute, and twice as long each time after, up to half an hour.
+  With `gave_up`, trying again cannot help (none is left, the provider does not let the account use
+  it, the account's login is not taken), and the pool tries no more.
+- Scheduled resets are kept in `state.json`. Removing the subscription forgets its scheduled reset.
 
 ## Adding a subscription
 

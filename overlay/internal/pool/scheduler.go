@@ -99,7 +99,7 @@ func (s *scheduler) PickAuth(ctx context.Context, req pluginapi.SchedulerPickReq
 				continue
 			}
 		}
-		_, refuses := refusesUntil(auth, models, now)
+		_, refuses := refusesUntil(auth, models, now, p.probes.cleared(auth.ID))
 		eligible = append(eligible, candidate{id: auth.ID, week: week, refuses: refuses})
 	}
 	if len(eligible) == 0 {

@@ -14,6 +14,8 @@ What the pool adds:
 - **Which subscription serves a request:** of those the person may use, the one whose weekly
   reset is closest, whoever owns it.
 - **Usage figures** per person, model and subscription, by week.
+- **Resets**: the limit resets Claude and Codex give an account, used when the site asks or once
+  the limit they give back is used up, and a way to clear the proxy's cooldown on an account.
 - **The site API**, on a port of its own, through which a website runs all of this:
   [docs/site-api.md](docs/site-api.md).
 

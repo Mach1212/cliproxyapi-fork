@@ -8,6 +8,7 @@
 //     weekly reset is closest (scheduler.go)
 //   - fast mode taken off a request for a subscription that does not allow it (fastmode.go)
 //   - token counts per person, model and subscription (usage.go)
+//   - an account's limit resets, used when the site asks or once a limit is used up (resets.go)
 //   - an API for the site that manages all of this, on a port of its own (api.go)
 //
 // Everything is off unless POOL_STATE_DIR is set: without it this build behaves as upstream.
@@ -76,7 +77,10 @@ type Pool struct {
 	usage   *Usage
 	probes  *probes
 	signins *signins
+	resets  *resetUses
 	now     func() time.Time
+	// background counts the scheduled resets being used.
+	background sync.WaitGroup
 }
 
 var (
@@ -139,18 +143,20 @@ func newPool(cfg Config, manager *coreauth.Manager) (*Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Pool{cfg: cfg, manager: manager, state: state, usage: usage, probes: newProbes(), signins: newSignins(), now: time.Now}
+	p := &Pool{cfg: cfg, manager: manager, state: state, usage: usage, probes: newProbes(), signins: newSignins(), resets: newResetUses(), now: time.Now}
 	usage.person = p.personOfPrincipal
 	return p, nil
 }
 
-// run keeps what the pool holds in memory on disk and refreshes account usage pages.
-// It ends with ctx, after a last save.
+// run keeps what the pool holds in memory on disk, refreshes account usage pages and uses the
+// scheduled resets whose limit is used up. It ends with ctx, after a last save.
 func (p *Pool) run(ctx context.Context) {
 	save := time.NewTicker(5 * time.Second)
 	defer save.Stop()
 	probe := time.NewTicker(time.Minute)
 	defer probe.Stop()
+	watch := time.NewTicker(scheduledWatch)
+	defer watch.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -160,6 +166,8 @@ func (p *Pool) run(ctx context.Context) {
 			p.flush()
 		case <-probe.C:
 			p.readUsagePages(ctx)
+		case <-watch.C:
+			p.watchScheduledResets(ctx)
 		}
 	}
 }

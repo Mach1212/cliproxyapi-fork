@@ -123,6 +123,12 @@ type usagePage struct {
 	hasUsed bool
 	reset   time.Time
 	models  []ModelLimit
+	// resets are the account's resets (resets.go). resetsKnown is false when they could not
+	// be read with the page: the ones read before stay.
+	resets      []reset
+	resetsKnown bool
+	// resetsApplicable is how many of a Codex account's resets OpenAI would take now.
+	resetsApplicable int
 }
 
 // namesReset tells whether the page names a weekly reset that is still to come.
@@ -130,12 +136,32 @@ func (page usagePage) namesReset(now time.Time) bool {
 	return page.reset.After(now) && page.reset.Sub(now) <= weekHorizon
 }
 
+// usedUp tells whether the page says the limit is used up: limitWeek for the week, else the
+// name of a model limit, such as "Fable".
+func (page usagePage) usedUp(limit string, now time.Time) bool {
+	if limit == limitWeek {
+		return page.hasUsed && page.used >= 1 && page.namesReset(now)
+	}
+	for _, model := range page.models {
+		if strings.EqualFold(model.Model, limit) {
+			return model.Used >= 1 && (model.ResetAt == nil || model.ResetAt.After(now))
+		}
+	}
+	return false
+}
+
 // with puts another answer for the same page together with this one. What this one has
-// stays: the other adds only the week's figures when this one has none, and the limits of
-// models this one does not name.
+// stays: the other adds only the week's figures when this one has none, the limits of models
+// this one does not name, and what it says of the resets when this one says nothing.
 func (page usagePage) with(other usagePage) usagePage {
 	if !page.hasUsed && page.reset.IsZero() {
 		page.used, page.hasUsed, page.reset = other.used, other.hasUsed, other.reset
+	}
+	if !page.resetsKnown {
+		page.resets, page.resetsKnown = other.resets, other.resetsKnown
+	}
+	if page.resetsApplicable == 0 {
+		page.resetsApplicable = other.resetsApplicable
 	}
 	page.models = slices.Clone(page.models)
 	for _, limit := range other.models {
@@ -164,6 +190,9 @@ type probe struct {
 	wait     time.Duration
 	failed   bool
 	inFlight bool
+	// cleared is when the account's limit was last given back (resets.go). What its answers
+	// said before then is of before.
+	cleared time.Time
 }
 
 const (
@@ -200,6 +229,66 @@ func (ps *probes) modelLimits(id string, now time.Time) []ModelLimit {
 	return limits
 }
 
+// resetsOf returns the account's resets as last read, without those that have expired.
+func (ps *probes) resetsOf(id string, now time.Time) []reset {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	var resets []reset
+	if entry := ps.entries[id]; entry != nil {
+		for _, r := range entry.page.resets {
+			if r.expires.IsZero() || r.expires.After(now) {
+				resets = append(resets, r)
+			}
+		}
+	}
+	return resets
+}
+
+// put keeps a page read outside the usual reads, leaving when the next one is due as it is.
+func (ps *probes) put(id string, page usagePage) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	entry := ps.entries[id]
+	if entry == nil {
+		entry = &probe{}
+		ps.entries[id] = entry
+	}
+	if !page.resetsKnown {
+		page.resets = entry.page.resets
+	}
+	entry.page, entry.read = page, true
+}
+
+// forget drops what the account's page said of its use, which is of before its limit was given
+// back at now, and has the page read again at the next round. The resets stay until then.
+func (ps *probes) forget(id string, now time.Time) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	entry := ps.entries[id]
+	if entry == nil {
+		entry = &probe{}
+		ps.entries[id] = entry
+	}
+	entry.page = usagePage{resets: entry.page.resets}
+	entry.read, entry.wait, entry.cleared = false, 0, now
+}
+
+// cleared returns when the account's limit was last given back, zero when it was not.
+func (ps *probes) cleared(id string) time.Time {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if entry := ps.entries[id]; entry != nil {
+		return entry.cleared
+	}
+	return time.Time{}
+}
+
+// observedSince tells whether figures observed at the time were observed after the account's
+// limit was last given back at cleared: before then, they are of before.
+func observedSince(observed, cleared time.Time) bool {
+	return cleared.IsZero() || observed.After(cleared)
+}
+
 // weeklyOf is a subscription's weekly limit as far as the pool knows it: from the account's
 // own answers first, which are newer than a page read up to ten minutes ago, else from its
 // usage page.
@@ -207,7 +296,10 @@ func (p *Pool) weeklyOf(auth *coreauth.Auth, now time.Time) Weekly {
 	if auth == nil {
 		return Weekly{}
 	}
-	week := weeklyFromSignals(auth.Provider, auth.Quota.Signals, now)
+	var week Weekly
+	if observedSince(auth.Quota.ObservedAt, p.probes.cleared(auth.ID)) {
+		week = weeklyFromSignals(auth.Provider, auth.Quota.Signals, now)
+	}
 	if !week.ResetAt.IsZero() {
 		return week
 	}
@@ -273,7 +365,16 @@ func (ps *probes) end(id string, page usagePage, read bool, now time.Time) {
 		return
 	}
 	entry.inFlight = false
+	if now.Before(entry.cleared) {
+		// It was asked for before the account's limit was given back, so it is of before: the
+		// page is read again at the next round.
+		entry.wait = 0
+		return
+	}
 	if read {
+		if !page.resetsKnown {
+			page.resets = entry.page.resets
+		}
 		entry.page, entry.read = page, true
 		if page.namesReset(now) {
 			entry.wait, entry.failed = probeWait, false
@@ -302,6 +403,10 @@ type usageSource struct {
 	// body, when there is one, is sent with a POST. It can need what the account knows.
 	body func(auth *coreauth.Auth) (string, error)
 	read func(body []byte) (usagePage, error)
+	// resets, when the provider lists an account's resets apart from its page, is where:
+	// readResets reads them, with what the page said.
+	resets     string
+	readResets func(body []byte, page usagePage) ([]reset, error)
 }
 
 var usageSources = map[string]usageSource{
@@ -324,7 +429,9 @@ var usageSources = map[string]usageSource{
 			"OpenAI-Beta":   "codex-1",
 			"Originator":    "Codex Desktop",
 		},
-		read: readCodexUsage,
+		read:       readCodexUsage,
+		resets:     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
+		readResets: readCodexResets,
 	},
 	"xai": {
 		urls: []string{"https://cli-chat-proxy.grok.com/v1/billing?format=credits"},
@@ -366,11 +473,18 @@ func antigravityProject(auth *coreauth.Auth) (string, error) {
 	return string(body), err
 }
 
-func (p *Pool) askUsage(ctx context.Context, auth *coreauth.Auth, source usageSource) (usagePage, error) {
+// headerFor is the source's header for the account's requests: a Codex account's id goes with
+// them, when it has one.
+func headerFor(auth *coreauth.Auth, source usageSource) map[string]string {
 	header := maps.Clone(source.header)
 	if account, _ := auth.Metadata["account_id"].(string); account != "" && strings.EqualFold(auth.Provider, "codex") {
 		header["Chatgpt-Account-Id"] = account
 	}
+	return header
+}
+
+func (p *Pool) askUsage(ctx context.Context, auth *coreauth.Auth, source usageSource) (usagePage, error) {
+	header := headerFor(auth, source)
 	request := map[string]any{
 		"auth_index": auth.EnsureIndex(),
 		"method":     "GET",
@@ -403,21 +517,51 @@ func (p *Pool) askUsage(ctx context.Context, auth *coreauth.Auth, source usageSo
 	if !read {
 		return usagePage{}, failed
 	}
+	if source.resets != "" {
+		resets, err := p.askResets(ctx, auth.EnsureIndex(), header, source, page)
+		if err != nil {
+			log.Warnf("pool: %s: its resets could not be read: %v", auth.ID, err)
+		} else {
+			page.resets, page.resetsKnown = resets, true
+		}
+	}
 	return page, nil
 }
 
-func (p *Pool) askUsageAt(ctx context.Context, request map[string]any, read func(body []byte) (usagePage, error)) (usagePage, error) {
-	var answer struct {
-		StatusCode int    `json:"status_code"`
-		Body       string `json:"body"`
+func (p *Pool) askResets(ctx context.Context, index string, header map[string]string, source usageSource, page usagePage) ([]reset, error) {
+	answer, err := p.askProvider(ctx, map[string]any{"auth_index": index, "method": "GET", "header": header, "url": source.resets})
+	if err != nil {
+		return nil, err
 	}
-	if err := p.management(ctx, "POST", "/requests/api-call", request, &answer); err != nil {
+	if answer.StatusCode != 200 {
+		return nil, errStatus("it", answer.StatusCode)
+	}
+	return source.readResets([]byte(answer.Body), page)
+}
+
+func (p *Pool) askUsageAt(ctx context.Context, request map[string]any, read func(body []byte) (usagePage, error)) (usagePage, error) {
+	answer, err := p.askProvider(ctx, request)
+	if err != nil {
 		return usagePage{}, err
 	}
 	if answer.StatusCode != 200 {
 		return usagePage{}, errStatus("it", answer.StatusCode)
 	}
 	return read([]byte(answer.Body))
+}
+
+// providerAnswer is what a provider answered a request the pool made with an account's token.
+type providerAnswer struct {
+	StatusCode int    `json:"status_code"`
+	Body       string `json:"body"`
+}
+
+// askProvider makes a request with the account's token through the management API, which
+// puts the token in, so the pool never holds one.
+func (p *Pool) askProvider(ctx context.Context, request map[string]any) (providerAnswer, error) {
+	var answer providerAnswer
+	err := p.management(ctx, "POST", "/requests/api-call", request, &answer)
+	return answer, err
 }
 
 // A page that does not look like a usage page is an error, not a page that names nothing:
@@ -440,11 +584,12 @@ func readClaudeUsage(body []byte) (usagePage, error) {
 				} `json:"model"`
 			} `json:"scope"`
 		} `json:"limits"`
+		CedarEmber json.RawMessage `json:"cedar_ember"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil || (raw.SevenDay == nil && raw.Limits == nil) {
 		return usagePage{}, errNotUsagePage
 	}
-	var page usagePage
+	page := usagePage{resets: readClaudeGrants(raw.CedarEmber), resetsKnown: true}
 	var week *struct {
 		// Utilization is 0 to 100.
 		Utilization *float64 `json:"utilization"`
@@ -495,6 +640,9 @@ func readCodexUsage(body []byte) (usagePage, error) {
 	var raw struct {
 		// Null for an account without a limit, which is not the same as a page without it.
 		RateLimit json.RawMessage `json:"rate_limit"`
+		Resets    *struct {
+			Applicable int `json:"applicable_available_count"`
+		} `json:"rate_limit_reset_credits"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil || raw.RateLimit == nil {
 		return usagePage{}, errNotUsagePage
@@ -507,6 +655,9 @@ func readCodexUsage(body []byte) (usagePage, error) {
 		return usagePage{}, errNotUsagePage
 	}
 	var page usagePage
+	if raw.Resets != nil {
+		page.resetsApplicable = raw.Resets.Applicable
+	}
 	if limit == nil {
 		return page, nil
 	}
@@ -638,13 +789,14 @@ func readAntigravityUsage(body []byte) (usagePage, error) {
 // refusesUntil tells whether the account's last answer for one of these models was a refusal
 // that lasts: Anthropic says so in the answer's headers, with the time the limit starts over.
 // That is how a full limit of one model shows, such as Fable's, while the account still
-// serves its other models. The proxy does not set such an account aside by itself.
-func refusesUntil(auth *coreauth.Auth, models []string, now time.Time) (time.Time, bool) {
+// serves its other models. The proxy does not set such an account aside by itself. A refusal
+// from before the account's limit was given back at cleared does not count.
+func refusesUntil(auth *coreauth.Auth, models []string, now, cleared time.Time) (time.Time, bool) {
 	if auth == nil || !strings.EqualFold(auth.Provider, "claude") {
 		return time.Time{}, false
 	}
 	for stateModel, state := range auth.ModelStates {
-		if state == nil {
+		if state == nil || !observedSince(state.Quota.ObservedAt, cleared) {
 			continue
 		}
 		matches := false

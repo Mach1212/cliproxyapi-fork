@@ -88,9 +88,13 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 func writeError(w http.ResponseWriter, err error) {
 	var api *apiError
 	var management *managementError
+	var refusal *resetRefusal
 	switch {
 	case errors.As(err, &api):
 		writeJSON(w, api.status, map[string]string{"error": api.message})
+	case errors.As(err, &refusal):
+		// What became of a reset is the owner's to know.
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": refusal.message})
 	case errors.Is(err, errUnknownSignin):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 	case errors.Is(err, errUnknownProvider):
@@ -148,6 +152,10 @@ func (p *Pool) apiHandler() http.Handler {
 	handle("GET /pool/v1/subscriptions", p.apiSubscriptions)
 	handle("PUT /pool/v1/subscriptions/{id}/rule", p.apiSetRule)
 	handle("DELETE /pool/v1/subscriptions/{id}", p.apiRemoveSubscription)
+	handle("POST /pool/v1/subscriptions/{id}/resets", p.apiUseReset)
+	handle("DELETE /pool/v1/subscriptions/{id}/cooldown", p.apiClearCooldown)
+	handle("PUT /pool/v1/subscriptions/{id}/scheduled-reset", p.apiScheduleReset)
+	handle("DELETE /pool/v1/subscriptions/{id}/scheduled-reset", p.apiUnscheduleReset)
 	handle("GET /pool/v1/tokens", p.apiTokens)
 	handle("PUT /pool/v1/tokens/{person}/{name}", p.apiMintToken)
 	handle("DELETE /pool/v1/tokens/{person}/{name}", p.apiRevokeToken)
@@ -211,6 +219,11 @@ type Subscription struct {
 	} `json:"weekly"`
 	ModelLimits []ModelLimit `json:"model_limits,omitempty"`
 	Rule        Rule         `json:"rule"`
+	// Cooldown is nil while the proxy does not hold the account back.
+	Cooldown *Cooldown `json:"cooldown"`
+	// Resets is always there, empty for an account that has none.
+	Resets         []ResetOffer    `json:"resets"`
+	ScheduledReset *ScheduledReset `json:"scheduled_reset"`
 }
 
 func accountEmail(auth *coreauth.Auth) string {
@@ -242,6 +255,11 @@ func (p *Pool) subscriptions() []Subscription {
 			StatusMessage: auth.StatusMessage,
 			Rule:          p.state.rule(auth.ID),
 			ModelLimits:   p.probes.modelLimits(auth.ID, now),
+			Cooldown:      cooldownOf(auth, now),
+			Resets:        offers(p.probes.resetsOf(auth.ID, now)),
+		}
+		if scheduled, ok := p.state.scheduledReset(auth.ID); ok {
+			sub.ScheduledReset = &scheduled
 		}
 		week := p.weeklyOf(auth, now)
 		sub.Weekly.Used, sub.Weekly.UsedKnown = week.Used, week.UsedKnown
@@ -293,7 +311,7 @@ func (p *Pool) apiRemoveSubscription(r *http.Request) (any, error) {
 	if err := p.management(r.Context(), http.MethodDelete, "/credentials?name="+url.QueryEscape(id), nil, nil); err != nil {
 		return nil, err
 	}
-	return nil, p.state.removeRule(id)
+	return nil, p.state.removeSubscription(id)
 }
 
 func (p *Pool) apiTokens(*http.Request) (any, error) {

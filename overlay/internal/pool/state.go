@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,6 +38,20 @@ type stateFile struct {
 	Tokens map[string]Token `json:"tokens"`
 	// Subscriptions by account id, which is the name of its file.
 	Subscriptions map[string]Rule `json:"subscriptions"`
+	// ScheduledResets by account id (resets.go).
+	ScheduledResets map[string]ScheduledReset `json:"scheduled_resets,omitempty"`
+}
+
+// ScheduledReset is a reset its owner wants used once the limit it gives back is used up.
+type ScheduledReset struct {
+	Kind     string    `json:"kind"`
+	Name     string    `json:"name"`
+	WaitsFor string    `json:"waits_for"`
+	Since    time.Time `json:"since"`
+	// Problem says why the last try did not use the reset, empty while none failed.
+	Problem string `json:"problem,omitempty"`
+	// GaveUp is set once trying again cannot help: the pool then tries no more.
+	GaveUp bool `json:"gave_up,omitempty"`
 }
 
 // State is the pool's tokens and rules, kept in memory and saved to state.json.
@@ -49,7 +64,7 @@ type State struct {
 
 func loadState(dir string) (*State, error) {
 	s := &State{path: filepath.Join(dir, "state.json")}
-	s.data = stateFile{Version: 1, Tokens: map[string]Token{}, Subscriptions: map[string]Rule{}}
+	s.data = stateFile{Version: 1, Tokens: map[string]Token{}, Subscriptions: map[string]Rule{}, ScheduledResets: map[string]ScheduledReset{}}
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -68,6 +83,9 @@ func loadState(dir string) (*State, error) {
 	}
 	if s.data.Subscriptions == nil {
 		s.data.Subscriptions = map[string]Rule{}
+	}
+	if s.data.ScheduledResets == nil {
+		s.data.ScheduledResets = map[string]ScheduledReset{}
 	}
 	return s, nil
 }
@@ -240,10 +258,67 @@ func (s *State) setRule(subscription string, rule Rule) error {
 	return s.save()
 }
 
-func (s *State) removeRule(subscription string) error {
+// removeSubscription forgets the subscription's rule and its scheduled reset.
+func (s *State) removeSubscription(subscription string) error {
 	s.mu.Lock()
-	_, had := s.data.Subscriptions[subscription]
+	_, hadRule := s.data.Subscriptions[subscription]
+	_, hadReset := s.data.ScheduledResets[subscription]
 	delete(s.data.Subscriptions, subscription)
+	delete(s.data.ScheduledResets, subscription)
+	s.mu.Unlock()
+	if !hadRule && !hadReset {
+		return nil
+	}
+	return s.save()
+}
+
+func (s *State) scheduledResets() map[string]ScheduledReset {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.data.ScheduledResets)
+}
+
+func (s *State) scheduledReset(subscription string) (ScheduledReset, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	scheduled, ok := s.data.ScheduledResets[subscription]
+	return scheduled, ok
+}
+
+// scheduleReset replaces whatever reset was scheduled for the subscription.
+func (s *State) scheduleReset(subscription string, scheduled ScheduledReset) error {
+	s.mu.Lock()
+	s.data.ScheduledResets[subscription] = scheduled
+	s.mu.Unlock()
+	return s.save()
+}
+
+// unscheduleReset forgets the subscription's scheduled reset: the one scheduled at since, or
+// whichever it is when since is zero. One scheduled again meanwhile stays.
+func (s *State) unscheduleReset(subscription string, since time.Time) error {
+	s.mu.Lock()
+	scheduled, had := s.data.ScheduledResets[subscription]
+	had = had && (since.IsZero() || scheduled.Since.Equal(since))
+	if had {
+		delete(s.data.ScheduledResets, subscription)
+	}
+	s.mu.Unlock()
+	if !had {
+		return nil
+	}
+	return s.save()
+}
+
+// noteScheduledResetProblem notes why the reset scheduled at since was not used, and whether the
+// pool gave up on it. One scheduled again meanwhile is left as it is.
+func (s *State) noteScheduledResetProblem(subscription string, since time.Time, problem string, gaveUp bool) error {
+	s.mu.Lock()
+	scheduled, had := s.data.ScheduledResets[subscription]
+	had = had && scheduled.Since.Equal(since)
+	if had {
+		scheduled.Problem, scheduled.GaveUp = problem, gaveUp
+		s.data.ScheduledResets[subscription] = scheduled
+	}
 	s.mu.Unlock()
 	if !had {
 		return nil

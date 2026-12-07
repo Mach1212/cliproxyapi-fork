@@ -6,30 +6,46 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-// usagePages stands in for the management API where it asks a provider's usage page: it
-// answers with the page the test has put up at that address, and keeps what it was asked.
+// usagePages stands in for the management API where it asks a provider something: it answers
+// with the page the test has put up at that address, with HTTP 200 unless the test set another
+// status for it, and keeps what it was asked.
 type usagePages struct {
-	pages map[string]string
+	mu       sync.Mutex
+	pages    map[string]string
+	statuses map[string]int
+	// after puts pages up once an address is asked: what a provider's pages say after a reset.
+	after map[string]map[string]string
 	asked []map[string]any
 }
 
 func serveUsagePages(t *testing.T, p *Pool) *usagePages {
 	t.Helper()
-	pages := &usagePages{pages: map[string]string{}}
+	pages := &usagePages{pages: map[string]string{}, statuses: map[string]int{}}
 	management := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var call map[string]any
 		if r.URL.Path != "/requests/api-call" || json.NewDecoder(r.Body).Decode(&call) != nil {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		pages.mu.Lock()
+		defer pages.mu.Unlock()
 		pages.asked = append(pages.asked, call)
-		_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 200, "body": pages.pages[call["url"].(string)]})
+		url := call["url"].(string)
+		status := pages.statuses[url]
+		if status == 0 {
+			status = http.StatusOK
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status_code": status, "body": pages.pages[url]})
+		for address, page := range pages.after[url] {
+			pages.pages[address] = page
+		}
 	}))
 	t.Cleanup(management.Close)
 	p.cfg.ManagementURL = management.URL
@@ -295,10 +311,12 @@ func TestUsagePagesRefreshEnabledAccountsEvenWithKnownHeaders(t *testing.T) {
 	pages := serveUsagePages(t, p)
 	pages.pages[usageSources["claude"].urls[0]] = `{"seven_day":{"utilization":47,"resets_at":"2026-11-14T12:00:00Z"},"limits":[{"kind":"weekly_scoped","percent":93,"scope":{"model":{"display_name":"Fable"}}}]}`
 	pages.pages[usageSources["codex"].urls[0]] = `{"rate_limit":{"primary_window":{"used_percent":1,"limit_window_seconds":604800,"reset_at":1794657600}}}`
+	pages.pages[usageSources["codex"].resets] = `{"credits":[]}`
 	pages.pages[usageSources["xai"].urls[0]] = `{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-11-17T03:26:18Z"},"creditUsagePercent":8}}`
 	p.readUsagePages(context.Background())
-	if len(pages.asked) != 3 {
-		t.Fatalf("first read: %d calls; want 3", len(pages.asked))
+	// Codex lists its resets apart from its page.
+	if len(pages.asked) != 4 {
+		t.Fatalf("first read: %d calls; want 4", len(pages.asked))
 	}
 	for _, call := range pages.asked {
 		header := call["header"].(map[string]any)
@@ -310,7 +328,7 @@ func TestUsagePagesRefreshEnabledAccountsEvenWithKnownHeaders(t *testing.T) {
 			if header["anthropic-beta"] != "oauth-2025-04-20" || header["User-Agent"] != "claude-cli/2.1.280 (external, cli)" || header["Accept"] != "application/json" || header["Content-Type"] != "application/json" {
 				t.Errorf("claude headers: %v", header)
 			}
-		case usageSources["codex"].urls[0]:
+		case usageSources["codex"].urls[0], usageSources["codex"].resets:
 			if header["Chatgpt-Account-Id"] != "acct-1" || header["OpenAI-Beta"] != "codex-1" || header["Originator"] != "Codex Desktop" || header["Content-Type"] != "application/json" {
 				t.Errorf("codex headers: %v", header)
 			}
@@ -334,13 +352,13 @@ func TestUsagePagesRefreshEnabledAccountsEvenWithKnownHeaders(t *testing.T) {
 	}
 	p.now = func() time.Time { return testNow.Add(9 * time.Minute) }
 	p.readUsagePages(context.Background())
-	if len(pages.asked) != 3 {
+	if len(pages.asked) != 4 {
 		t.Errorf("before refresh: %d calls", len(pages.asked))
 	}
 	pages.pages[usageSources["claude"].urls[0]] = `{"seven_day":{"utilization":48,"resets_at":"2026-11-14T12:00:00Z"},"limits":[{"kind":"weekly_scoped","percent":94,"scope":{"model":{"display_name":"Fable"}}}]}`
 	p.now = func() time.Time { return testNow.Add(probeWait) }
 	p.readUsagePages(context.Background())
-	if len(pages.asked) != 6 {
+	if len(pages.asked) != 8 {
 		t.Errorf("after refresh: %d calls", len(pages.asked))
 	}
 	if got := p.subscriptions()[0].ModelLimits[0].Used; got != .94 {
@@ -377,6 +395,27 @@ func TestUsageProbeBackoffAndInFlight(t *testing.T) {
 		if !ps.begin("a", now.Add(probeWait)) {
 			t.Fatal("first failure after success did not start at ten minutes")
 		}
+	}
+}
+
+func TestAPageAskedForBeforeALimitWasGivenBackIsDropped(t *testing.T) {
+	ps := newProbes()
+	used := usagePage{used: 1, hasUsed: true, reset: testNow.Add(time.Hour)}
+	if !ps.begin("a", testNow) {
+		t.Fatal("the first read was refused")
+	}
+	// The limit is given back while the page is being read.
+	ps.forget("a", testNow.Add(time.Second))
+	ps.end("a", used, true, testNow)
+	if week, ok := ps.get("a", testNow.Add(2*time.Second)); ok {
+		t.Errorf("the page of before was kept: %+v", week)
+	}
+	if !ps.begin("a", testNow.Add(2*time.Second)) {
+		t.Error("the page is not read again at the next round")
+	}
+	ps.end("a", usagePage{used: 0, hasUsed: true, reset: testNow.Add(7 * 24 * time.Hour)}, true, testNow.Add(2*time.Second))
+	if week, ok := ps.get("a", testNow.Add(3*time.Second)); !ok || week.Used != 0 {
+		t.Errorf("the page read after: %+v %v", week, ok)
 	}
 }
 
