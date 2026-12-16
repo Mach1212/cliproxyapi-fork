@@ -10,7 +10,8 @@ What the pool adds:
   person's id where it would otherwise keep the key.
 - **A rule per subscription**, set by its owner: who may use it, the share of the week kept
   for the owner, the share of Claude's Fable limit kept for the owner, blocked models, fast
-  mode. The rule binds everyone but the owner.
+  mode. The rule binds everyone but the owner, and stays with the account when it is signed in
+  again, also under another name.
 - **Which subscription serves a request:** of those the person may use, the one whose weekly
   reset is closest, whoever owns it.
 - **Usage figures** per person, model and subscription, by week.

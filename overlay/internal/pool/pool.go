@@ -9,6 +9,7 @@
 //   - fast mode taken off a request for a subscription that does not allow it (fastmode.go)
 //   - token counts per person, model and subscription (usage.go)
 //   - an account's limit resets, used when the site asks or once a limit is used up (resets.go)
+//   - an account signed in again under a new name keeps its place and its rule (relogin.go)
 //   - an API for the site that manages all of this, on a port of its own (api.go)
 //
 // Everything is off unless POOL_STATE_DIR is set: without it this build behaves as upstream.
@@ -78,7 +79,9 @@ type Pool struct {
 	probes  *probes
 	signins *signins
 	resets  *resetUses
-	now     func() time.Time
+	// relogins keeps two looks for logins of one account from taking the same one out.
+	relogins sync.Mutex
+	now      func() time.Time
 	// background counts the scheduled resets being used.
 	background sync.WaitGroup
 }
@@ -165,6 +168,7 @@ func (p *Pool) run(ctx context.Context) {
 		case <-save.C:
 			p.flush()
 		case <-probe.C:
+			p.replaceRelogins(ctx, "")
 			p.readUsagePages(ctx)
 		case <-watch.C:
 			p.watchScheduledResets(ctx)

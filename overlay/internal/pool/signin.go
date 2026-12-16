@@ -189,7 +189,7 @@ func (p *Pool) signinStatus(ctx context.Context, state string) (SigninStatus, er
 		switch answer.Status {
 		case "ok":
 			if answer.AuthID != "" {
-				return p.signedIn(state, signin, answer.AuthID)
+				return p.signedIn(ctx, state, signin, answer.AuthID)
 			}
 			signin.saved = p.now()
 			p.signins.markSaved(state, signin.saved)
@@ -201,11 +201,11 @@ func (p *Pool) signinStatus(ctx context.Context, state string) (SigninStatus, er
 		}
 	}
 	if signin.subscription != "" {
-		return p.signedIn(state, signin, signin.subscription)
+		return p.signedIn(ctx, state, signin, signin.subscription)
 	}
 	// The account may take a moment to join the pool after the proxy saved it.
 	if id, ok := p.newAccount(signin); ok {
-		return p.signedIn(state, signin, id)
+		return p.signedIn(ctx, state, signin, id)
 	}
 	if p.now().Sub(signin.saved) < signinSettle {
 		return SigninStatus{Status: "wait"}, nil
@@ -229,10 +229,15 @@ func (p *Pool) newAccount(signin pendingSignin) (string, bool) {
 	return found[0], true
 }
 
-// signedIn gives the account the sign-in's rule and forgets the sign-in.
-func (p *Pool) signedIn(state string, signin pendingSignin, id string) (SigninStatus, error) {
-	if err := p.state.setRule(id, signin.rule); err != nil {
-		return SigninStatus{}, err
+// signedIn gives the account the sign-in's rule and forgets the sign-in. An account the pool
+// has already keeps its rule: the proxy saved its login under the name it had, or under a new
+// one that takes the older login's place (relogin.go).
+func (p *Pool) signedIn(ctx context.Context, state string, signin pendingSignin, id string) (SigninStatus, error) {
+	p.replaceRelogins(ctx, id)
+	if !p.state.hasRule(id) {
+		if err := p.state.setRule(id, signin.rule); err != nil {
+			return SigninStatus{}, err
+		}
 	}
 	p.signins.remove(state)
 	return SigninStatus{Status: "ok", Subscription: id}, nil

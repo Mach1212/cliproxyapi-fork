@@ -165,7 +165,11 @@ func (p *Pool) apiHandler() http.Handler {
 	})
 	handle("PUT /pool/v1/operator", p.apiSetOperator)
 	handle("GET /pool/v1/usage", func(*http.Request) (any, error) {
-		return map[string]any{"week": WeekOf(p.now()), "rows": p.usage.Rows()}, nil
+		answer := map[string]any{"week": WeekOf(p.now()), "rows": p.usage.Rows()}
+		if replaced := p.replaced(); len(replaced) > 0 {
+			answer["replaced"] = replaced
+		}
+		return answer, nil
 	})
 	handle("GET /pool/v1/models", p.apiModels)
 	handle("POST /pool/v1/signins", p.apiStartSignin)

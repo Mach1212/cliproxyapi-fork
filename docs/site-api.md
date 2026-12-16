@@ -201,7 +201,8 @@ its rule. The answer:
 
 `GET /pool/v1/signins/{state}` tells how far it is: `{"status": "wait"}`, then once
 `{"status": "ok", "subscription": "<id>"}` or `{"status": "error", "error": "…"}`. With `ok`
-the new account has the rule the sign-in was started with, and the sign-in is forgotten.
+the new account has the rule the sign-in was started with, and the sign-in is forgotten. An
+account the pool has already keeps its rule instead (below).
 `DELETE /pool/v1/signins/{state}` gives it up. A sign-in not finished in 20 minutes is
 forgotten.
 
@@ -210,6 +211,27 @@ the others the pool takes the account of that provider that was not there when t
 started. When it cannot tell which one that is within a minute of the proxy saving it (an
 account that is in the pool already, or two added at once), the sign-in ends with an error
 and no account gets its rule.
+
+## An account signed in again
+
+An account keeps its rule when it is signed in again, however that is done: through this API,
+with `"subscription"` or as a new subscription, or on the proxy itself.
+
+- The proxy saves the new login under the account's name, or under a new one when it names
+  the file after something that changed: a Codex login is named after the account's plan, so
+  an account signed in after its plan changed gets a file of its own. Upstream replaces the
+  older file itself for Claude and xAI, not for Codex.
+- Two logins are of one account when they say so: a Codex login by its `account_id` and
+  `email` (a workspace's members share its `account_id`), a Claude login by its
+  `organization_uuid` and `account_uuid`.
+- Of two logins of one account, the newer takes the older one's place. It keeps its rule and
+  its scheduled reset, or gets the older login's where it has none, and the older login is
+  taken out of the proxy as `DELETE /pool/v1/subscriptions/{id}` does. The newer is the one a
+  sign-in through this API just saved, else the one whose tokens were renewed last.
+- A sign-in through this API that saves a login of an account the pool has keeps that
+  account's rule: the rule it was started with is for a new account.
+- The pool looks for such logins every minute, and when a sign-in through this API ends. That
+  needs `POOL_MANAGEMENT_KEY_FILE`.
 
 ## Usage
 
@@ -229,6 +251,10 @@ and no account gets its rule.
 - `person` is `unknown` for a key of the proxy's own list while no operator is named, and
   `internal` for what the proxy asks for itself.
 - `subscription` is empty in a row the proxy counted for a request that no account served.
+- `replaced`, left out while there is none, names each login the pool replaced with a newer
+  login of its account (above), and the subscription that took its place:
+  `{"codex-…-plus.json": "codex-…-pro.json"}`. The rows keep the login that served them; they
+  are that subscription's.
 - The counts are saved every five seconds, so a crash can lose the last few seconds.
 
 ## The rest

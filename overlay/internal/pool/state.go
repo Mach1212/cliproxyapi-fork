@@ -40,6 +40,9 @@ type stateFile struct {
 	Subscriptions map[string]Rule `json:"subscriptions"`
 	// ScheduledResets by account id (resets.go).
 	ScheduledResets map[string]ScheduledReset `json:"scheduled_resets,omitempty"`
+	// Replaced names each login the pool replaced with a newer login of its account, and the
+	// account id that took its place (relogin.go).
+	Replaced map[string]string `json:"replaced,omitempty"`
 }
 
 // ScheduledReset is a reset its owner wants used once the limit it gives back is used up.
@@ -64,7 +67,7 @@ type State struct {
 
 func loadState(dir string) (*State, error) {
 	s := &State{path: filepath.Join(dir, "state.json")}
-	s.data = stateFile{Version: 1, Tokens: map[string]Token{}, Subscriptions: map[string]Rule{}, ScheduledResets: map[string]ScheduledReset{}}
+	s.data = stateFile{Version: 1, Tokens: map[string]Token{}, Subscriptions: map[string]Rule{}, ScheduledResets: map[string]ScheduledReset{}, Replaced: map[string]string{}}
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -86,6 +89,9 @@ func loadState(dir string) (*State, error) {
 	}
 	if s.data.ScheduledResets == nil {
 		s.data.ScheduledResets = map[string]ScheduledReset{}
+	}
+	if s.data.Replaced == nil {
+		s.data.Replaced = map[string]string{}
 	}
 	return s, nil
 }
@@ -251,11 +257,49 @@ func (s *State) rule(subscription string) Rule {
 	return s.data.Subscriptions[subscription]
 }
 
+func (s *State) hasRule(subscription string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.data.Subscriptions[subscription]
+	return ok
+}
+
 func (s *State) setRule(subscription string, rule Rule) error {
 	s.mu.Lock()
 	s.data.Subscriptions[subscription] = rule
 	s.mu.Unlock()
 	return s.save()
+}
+
+// handOver gives kept the rule and the scheduled reset of older, a login of the same account,
+// where it has none of its own, and notes that kept took older's place.
+func (s *State) handOver(older, kept string) error {
+	s.mu.Lock()
+	if rule, ok := s.data.Subscriptions[older]; ok {
+		if _, has := s.data.Subscriptions[kept]; !has {
+			s.data.Subscriptions[kept] = rule
+		}
+	}
+	if scheduled, ok := s.data.ScheduledResets[older]; ok {
+		if _, has := s.data.ScheduledResets[kept]; !has {
+			s.data.ScheduledResets[kept] = scheduled
+		}
+	}
+	for login, successor := range s.data.Replaced {
+		if successor == older {
+			s.data.Replaced[login] = kept
+		}
+	}
+	s.data.Replaced[older] = kept
+	delete(s.data.Replaced, kept)
+	s.mu.Unlock()
+	return s.save()
+}
+
+func (s *State) replacedLogins() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.data.Replaced)
 }
 
 // removeSubscription forgets the subscription's rule and its scheduled reset.

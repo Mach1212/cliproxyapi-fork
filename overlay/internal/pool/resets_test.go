@@ -78,10 +78,12 @@ func heldBack(id, provider string) *coreauth.Auth {
 	return auth
 }
 
-func register(t *testing.T, p *Pool, auth *coreauth.Auth) {
+func register(t *testing.T, p *Pool, auths ...*coreauth.Auth) {
 	t.Helper()
-	if _, err := p.manager.Register(context.Background(), auth); err != nil {
-		t.Fatal(err)
+	for _, auth := range auths {
+		if _, err := p.manager.Register(context.Background(), auth); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
