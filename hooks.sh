@@ -66,8 +66,8 @@ replace sdk/cliproxy/auth/conductor_selection.go \
   "${tab}m.pluginScheduler = decorateScheduler(scheduler)"
 
 replace sdk/cliproxy/service_lifecycle.go \
-  "${tab}usage.StartDefault(ctx)" \
-  "${tab}usage.StartDefault(ctx)
+  "${tab}s.usageMgr().Start(ctx)" \
+  "${tab}s.usageMgr().Start(ctx)
 ${tab}if errPool := pool.Start(ctx, s.coreManager, s.accessManager); errPool != nil {
 ${tab}${tab}return errPool
 ${tab}}"
