@@ -420,7 +420,9 @@ type usageSource struct {
 
 var usageSources = map[string]usageSource{
 	"claude": {
-		urls: []string{"https://api.anthropic.com/api/oauth/usage"},
+		// Claude says what resets the account has only when asked, as Claude Code asks. The page
+		// has null in their place otherwise, whatever the account has.
+		urls: []string{"https://api.anthropic.com/api/oauth/usage?cedar_ember=1"},
 		header: map[string]string{
 			"User-Agent":     "claude-cli/2.1.280 (external, cli)",
 			"Authorization":  "Bearer $TOKEN$",
@@ -526,13 +528,16 @@ func (p *Pool) askUsage(ctx context.Context, auth *coreauth.Auth, source usageSo
 	if !read {
 		return usagePage{}, failed
 	}
-	if source.resets != "" {
+	switch {
+	case source.resets != "":
 		resets, err := p.askResets(ctx, auth.EnsureIndex(), header, source, page)
 		if err != nil {
 			log.Warnf("pool: %s: its resets could not be read: %v", auth.ID, err)
 		} else {
 			page.resets, page.resetsKnown = resets, true
 		}
+	case strings.EqualFold(auth.Provider, "claude") && !page.resetsKnown:
+		log.Warnf("pool: %s: its usage page does not say what resets it has", auth.ID)
 	}
 	return page, nil
 }
@@ -598,7 +603,8 @@ func readClaudeUsage(body []byte) (usagePage, error) {
 	if err := json.Unmarshal(body, &raw); err != nil || (raw.SevenDay == nil && raw.Limits == nil) {
 		return usagePage{}, errNotUsagePage
 	}
-	page := usagePage{resets: readClaudeGrants(raw.CedarEmber), resetsKnown: true}
+	var page usagePage
+	page.resets, page.resetsKnown = readClaudeGrants(raw.CedarEmber)
 	var week *struct {
 		// Utilization is 0 to 100.
 		Utilization *float64 `json:"utilization"`

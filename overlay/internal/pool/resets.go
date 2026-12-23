@@ -134,15 +134,19 @@ var claudeGrantKinds = map[string]struct{ name, waitsFor string }{
 }
 
 // readClaudeGrants reads the resets on Claude's usage page, which Claude calls the cedar_ember
-// grants. A grant the pool cannot read is left out: it never fails the page.
-func readClaudeGrants(raw json.RawMessage) []reset {
-	var block struct {
+// grants. It is false when the page does not say what resets there are, which is not the same as
+// an account without any. A grant the pool cannot read is left out: it never fails the page.
+func readClaudeGrants(raw json.RawMessage) ([]reset, bool) {
+	var block *struct {
 		Eligible bool              `json:"eligible"`
 		Grants   []json.RawMessage `json:"grants"`
 		Next     *string           `json:"next_grant_id"`
 	}
-	if len(raw) == 0 || json.Unmarshal(raw, &block) != nil || !block.Eligible {
-		return nil
+	if len(raw) == 0 || json.Unmarshal(raw, &block) != nil || block == nil {
+		return nil, false
+	}
+	if !block.Eligible {
+		return nil, true
 	}
 	var resets []reset
 	for _, rawGrant := range block.Grants {
@@ -178,7 +182,7 @@ func readClaudeGrants(raw json.RawMessage) []reset {
 		}
 		resets = append(resets, r)
 	}
-	return resets
+	return resets, true
 }
 
 // claudeGrantKind sorts a grant the way Claude Code does: one that gives back what Fable used

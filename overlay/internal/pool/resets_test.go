@@ -127,11 +127,11 @@ func TestClaudeResetsAreTheGrantsOnItsUsagePage(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !page.resetsKnown {
-			t.Errorf("%s: Claude's page always says what resets there are", cedar)
+			t.Errorf("%s: the page says what resets there are", cedar)
 		}
 		return page.resets
 	}
-	for _, cedar := range []string{claudeUsedGrants, `null`, `"something new"`, `{"eligible":false,"ineligible_reason":"no_grant","grants":[]}`, `{"eligible":false,"grants":[{"id":"g","resets_left":1,"usable_now":true}]}`} {
+	for _, cedar := range []string{claudeUsedGrants, `{"eligible":false,"ineligible_reason":"no_grant","grants":[]}`, `{"eligible":false,"grants":[{"id":"g","resets_left":1,"usable_now":true}]}`} {
 		if got := read(cedar); len(got) != 0 {
 			t.Errorf("%s: %v", cedar, described(got))
 		}
@@ -179,6 +179,34 @@ func TestClaudeResetsAreTheGrantsOnItsUsagePage(t *testing.T) {
 		`{"kind":"full","name":"Full reset","count":1,"expires_at":null,"usable_now":true,"waits_for":"week"}]`
 	if string(encoded) != wantOffers {
 		t.Errorf("offers: %s", encoded)
+	}
+}
+
+func TestClaudesPageIsAskedForTheResets(t *testing.T) {
+	p := newTestPool(t, account{id: "max.json", provider: "claude"})
+	pages := serveUsagePages(t, p)
+	const plain = "https://api.anthropic.com/api/oauth/usage"
+	pages.pages[plain] = claudePage(40, `null`)
+	pages.pages[plain+"?cedar_ember=1"] = claudePage(40, weeklyGrant)
+	p.readUsagePages(context.Background())
+	want := `weekly-1 weekly "Weekly reset" left=1 expires=2026-12-10T22:00:00Z usable=true waits="week"`
+	if got := described(p.probes.resetsOf("max.json", testNow)); len(got) != 1 || got[0] != want {
+		t.Fatalf("resets: %v", got)
+	}
+
+	// A page that does not say what resets there are leaves the ones read before.
+	now := testNow
+	p.now = func() time.Time { return now }
+	for _, cedar := range []string{`null`, `"something new"`} {
+		pages.pages[plain+"?cedar_ember=1"] = claudePage(50, cedar)
+		now = now.Add(probeWait)
+		p.readUsagePages(context.Background())
+		if week, _ := p.probes.get("max.json", now); week.Used != .5 {
+			t.Errorf("%s: the page was not read: %+v", cedar, week)
+		}
+		if got := described(p.probes.resetsOf("max.json", now)); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: resets: %v", cedar, got)
+		}
 	}
 }
 

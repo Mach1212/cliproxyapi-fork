@@ -132,7 +132,7 @@ When none is left, the request is refused with a message that says why:
 A reset gives one of an account's limits back before its time. Claude gives an account grants of
 them, of several kinds; Codex gives reset credits. The pool reads them with the account's usage
 page: from Claude's page itself, and from the list of credits OpenAI keeps beside a Codex
-account's page.
+account's page. When they cannot be read, the ones read before stay, and the log says so.
 
 An entry of `resets`:
 
