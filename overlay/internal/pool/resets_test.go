@@ -547,6 +547,80 @@ func TestAScheduledResetIsUsedOnceItsLimitIsUsedUp(t *testing.T) {
 	}
 }
 
+func TestAScheduledResetIsForgottenOnceItsResetIsGone(t *testing.T) {
+	ctx := context.Background()
+	usageURL := usageSources["claude"].urls[0]
+	expiry := time.Date(2026, 12, 10, 22, 0, 0, 0, time.UTC)
+	// The week is far from used up, so the pool never tries the scheduled reset.
+	start := func(t *testing.T) (*Pool, *usagePages) {
+		t.Helper()
+		p := newTestPool(t)
+		register(t, p, &coreauth.Auth{ID: "max.json", Provider: "claude", Status: coreauth.StatusActive, Metadata: map[string]any{"organization_uuid": claudeOrganization}})
+		pages := serveUsagePages(t, p)
+		pages.pages[usageURL] = claudePage(1, weeklyGrant)
+		p.readUsagePages(ctx)
+		if status, body := siteCall(t, p, "PUT", "/pool/v1/subscriptions/max.json/scheduled-reset", `{"kind":"weekly"}`); status != http.StatusOK {
+			t.Fatalf("scheduling: %d %v", status, body)
+		}
+		return p, pages
+	}
+	scheduledAt := func(p *Pool, at time.Time) bool {
+		p.now = func() time.Time { return at }
+		p.watchScheduledResets(ctx)
+		p.background.Wait()
+		_, ok := p.state.scheduledReset("max.json")
+		return ok
+	}
+
+	t.Run("expired", func(t *testing.T) {
+		p, pages := start(t)
+		if !scheduledAt(p, expiry.Add(-time.Second)) {
+			t.Fatal("forgotten before the reset expired")
+		}
+		if scheduledAt(p, expiry) {
+			t.Error("still scheduled once the reset expired")
+		}
+		if claims := askedFor(pages, claimURL); len(claims) != 0 {
+			t.Errorf("Claude was asked for the reset: %v", claims)
+		}
+	})
+	t.Run("used in Claude's app", func(t *testing.T) {
+		p, pages := start(t)
+		pages.pages[usageURL] = claudePage(1, `{"eligible":true,"grants":[
+			{"id":"weekly-1","resets_left":0,"type":"weekly"},
+			{"id":"session-1","resets_left":1,"usable_now":true,"type":"session"}]}`)
+		p.now = func() time.Time { return testNow.Add(probeWait) }
+		p.readUsagePages(ctx)
+		if scheduledAt(p, testNow.Add(probeWait)) {
+			t.Error("still scheduled once only a reset of another kind is left")
+		}
+	})
+	t.Run("used on the site", func(t *testing.T) {
+		p, pages := start(t)
+		pages.pages[claimURL] = `{"result":"reset"}`
+		pages.after = map[string]map[string]string{claimURL: {usageURL: claudePage(0, `{"eligible":true,"grants":[]}`)}}
+		if status, body := siteCall(t, p, "POST", "/pool/v1/subscriptions/max.json/resets", `{"kind":"weekly"}`); status != http.StatusOK {
+			t.Fatalf("using the reset: %d %v", status, body)
+		}
+		if _, ok := p.state.scheduledReset("max.json"); ok {
+			t.Error("still scheduled when the site asks next")
+		}
+	})
+	t.Run("not known", func(t *testing.T) {
+		p, pages := start(t)
+		// The pool starts anew: it has the schedule, and no page yet, then one without the resets.
+		p.probes = newProbes()
+		if !scheduledAt(p, testNow) {
+			t.Fatal("forgotten before the pool read what resets there are")
+		}
+		pages.pages[usageURL] = claudePage(1, `null`)
+		p.readUsagePages(ctx)
+		if !scheduledAt(p, testNow) {
+			t.Error("forgotten though the page does not say what resets there are")
+		}
+	})
+}
+
 func TestAScheduledCodexResetWaitsForOpenAIToSayTheWeekIsUsedUp(t *testing.T) {
 	ctx := context.Background()
 	p := newTestPool(t)

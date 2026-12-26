@@ -168,10 +168,11 @@ A scheduled reset:
   minutes before it looks at the account again, then twice as long each time, up to half an hour.
   A cooldown on the account that it has not seen yet, which is how hitting the limit shows first,
   it looks at at once.
-- Once the reset is used, the scheduled reset is gone.
+- Once the reset is used, the scheduled reset is gone. So it is once the account has no reset of
+  the kind left: it expired, or was used some other way.
 - `problem` says why the last try did not use it; it is left out while none failed. A try that may
   work later is made again after a minute, and twice as long each time after, up to half an hour.
-  With `gave_up`, trying again cannot help (none is left, the provider does not let the account use
+  With `gave_up`, trying again cannot help (the provider does not let the account use
   it, the account's login is not taken), and the pool tries no more.
 - Scheduled resets are kept in `state.json`. Removing the subscription forgets its scheduled reset.
 

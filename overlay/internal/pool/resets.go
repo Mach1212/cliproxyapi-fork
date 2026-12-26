@@ -561,11 +561,11 @@ func (p *Pool) limitUsedUp(auth *coreauth.Auth, limit string, now time.Time) boo
 // knows, or whose account the proxy holds back. A cooldown the watcher has not seen yet, which is
 // how hitting the limit shows first, is looked at at once, even while the watcher waits after an
 // earlier try. Each reset is used only once the account's page, read again, says its limit is
-// used up.
+// used up. One whose reset is gone is forgotten, whatever its limit says.
 func (p *Pool) watchScheduledResets(ctx context.Context) {
 	now := p.now()
 	for id, scheduled := range p.state.scheduledResets() {
-		if scheduled.GaveUp {
+		if p.forgetGoneReset(id, scheduled) || scheduled.GaveUp {
 			continue
 		}
 		auth, ok := p.manager.GetByID(id)
@@ -587,6 +587,19 @@ func (p *Pool) watchScheduledResets(ctx context.Context) {
 			p.useScheduledReset(ctx, auth, scheduled)
 		}()
 	}
+}
+
+// forgetGoneReset forgets the account's scheduled reset once the account has none of its kind left:
+// it expired, or was used some other way. It tells whether that is so.
+func (p *Pool) forgetGoneReset(id string, scheduled ScheduledReset) bool {
+	if !p.probes.noneLeft(id, scheduled.Kind, p.now()) {
+		return false
+	}
+	log.Infof("pool: %s: its scheduled %s is forgotten: the account has none left", id, strings.ToLower(scheduled.Name))
+	if err := p.state.unscheduleReset(id, scheduled.Since); err != nil {
+		log.Errorf("pool: %s: saving its scheduled reset: %v", id, err)
+	}
+	return true
 }
 
 // useScheduledReset tries the account's scheduled reset, and notes what became of it.
@@ -641,6 +654,10 @@ func (p *Pool) apiUseReset(r *http.Request) (any, error) {
 	result, err := p.useHeldReset(ctx, auth, body.Kind, "")
 	if err != nil {
 		return nil, err
+	}
+	// The site asks for the subscriptions next: the reset just used may be the scheduled one.
+	if scheduled, ok := p.state.scheduledReset(id); ok {
+		p.forgetGoneReset(id, scheduled)
 	}
 	return map[string]string{"result": result}, nil
 }

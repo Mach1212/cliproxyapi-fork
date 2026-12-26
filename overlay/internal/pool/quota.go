@@ -253,6 +253,20 @@ func (ps *probes) resetsOf(id string, now time.Time) []reset {
 	return resets
 }
 
+// noneLeft tells whether the account has no reset of the kind left, as last read. It is false
+// while the pool has not read what resets the account has, such as right after it started.
+func (ps *probes) noneLeft(id, kind string, now time.Time) bool {
+	ps.mu.Lock()
+	entry := ps.entries[id]
+	known := entry != nil && entry.page.resetsKnown
+	ps.mu.Unlock()
+	if !known {
+		return false
+	}
+	_, left := chooseReset(ps.resetsOf(id, now), kind)
+	return !left
+}
+
 // put keeps a page read outside the usual reads, leaving when the next one is due as it is.
 func (ps *probes) put(id string, page usagePage) {
 	ps.mu.Lock()
@@ -263,7 +277,7 @@ func (ps *probes) put(id string, page usagePage) {
 		ps.entries[id] = entry
 	}
 	if !page.resetsKnown {
-		page.resets = entry.page.resets
+		page.resets, page.resetsKnown = entry.page.resets, entry.page.resetsKnown
 	}
 	entry.page, entry.read = page, true
 }
@@ -278,7 +292,7 @@ func (ps *probes) forget(id string, now time.Time) {
 		entry = &probe{}
 		ps.entries[id] = entry
 	}
-	entry.page = usagePage{resets: entry.page.resets}
+	entry.page = usagePage{resets: entry.page.resets, resetsKnown: entry.page.resetsKnown}
 	entry.read, entry.wait, entry.cleared = false, 0, now
 }
 
@@ -382,7 +396,7 @@ func (ps *probes) end(id string, page usagePage, read bool, now time.Time) {
 	}
 	if read {
 		if !page.resetsKnown {
-			page.resets = entry.page.resets
+			page.resets, page.resetsKnown = entry.page.resets, entry.page.resetsKnown
 		}
 		entry.page, entry.read = page, true
 		if page.namesReset(now) {
